@@ -1,0 +1,720 @@
+---
+title: "PLoS Med 2026 SED cancer paper — additional analyses"
+author: "Fred Ho"
+format:
+  html:
+    toc: true
+    toc-depth: 3
+    code-fold: show
+    embed-resources: true
+editor: visual
+execute:
+  warning: false
+  message: false
+---
+
+Packages, and pipeline-wide parameters for parallelism, imputation count and MI seed.
+
+```{r}
+#| label: libraries
+library(tidyverse)
+library(survival)
+library(gtsummary)
+library(mice)
+library(furrr)
+library(tidyr)
+library(gt)
+library(howManyImputations)
+
+n_workers <- 20
+m_imp <- 20
+seed_mi <- 20260719
+```
+
+# Import and clean
+
+Merge accelerometer summaries with the cleaned UK Biobank data, convert durations from minutes to hours/day, and anchor follow-up to the end of accelerometer wear (dropping cancers diagnosed between baseline and wear as an additional analysis).
+
+```{r}
+#| label: import
+dat_cancer <- read.csv('dat_cancer_20260215.csv')
+dat_acc <- read.csv('acc_2026_7d_final_20260215.csv')
+
+dat_acc <- dat_acc |>
+  mutate(ID_71392 = str_sub(ID, 1, 7) |> as.numeric(), .before = ID) |>
+  select(-ID) |>
+  select(
+    ID_71392,
+    dur_total_nonwear_min,
+    dur_total_nighttime_min,
+    dur_total_SED_min,
+    dur_day_bouts_SED_30_min,
+    dur_day_bouts_SED_10_min,
+    dur_day_bouts_SED_60_min,
+    dur_total_LPA_min,
+    dur_total_MPA_min,
+    dur_total_VPA_min
+  )
+
+dat_acc <- dat_acc |>
+  mutate(across(
+    .cols = !starts_with('Nr_') & ends_with("_min"),
+    .fns = \(x) x / 60 # convert to per hour
+  )) |>
+  rename_with(
+    .fn = \(x) gsub("_min$", "", x),
+    .cols = ends_with("_min") & !matches("[0-9]_min$")
+  )
+
+dat <- dat_acc |> inner_join(dat_cancer, join_by(ID_71392))
+
+# Sample size in paper
+nrow(dat)
+
+# Anchor age and follow-up to end of accelerometer wear
+dat <- dat |>
+  mutate(
+    age = age + ((adate.acc - adate) / 365.25),
+    across(ends_with('.t'), ~ (.x - (adate.acc - adate) / 365.25))
+  )
+
+dat <- dat |> filter(can.t > 0)
+
+# Sample size after removing cancers between baseline and accelerometer wear
+nrow(dat)
+
+# Follow-up time
+dat |>
+  summarise(
+    Med = median(age),
+    Q1 = quantile(age, 0.25),
+    Q3 = quantile(age, 0.75)
+  )
+
+# Follow-up time
+dat |>
+  summarise(
+    Med = median(can.t),
+    Q1 = quantile(can.t, 0.25),
+    Q3 = quantile(can.t, 0.75)
+  )
+
+# Number (%) of primary events
+dat |>
+  summarise(
+    n_can.dth = sum(can.d == 1),
+    p_can.dth = n_can.dth / n(),
+
+    n_can.all = sum(can.e == 1),
+    p_can.all = n_can.all / n(),
+
+    n_can.obs = sum(can.obs.e == 1),
+    p_can.obs = n_can.obs / n(),
+
+    n_can.t2d = sum(can.t2d.e == 1),
+    p_can.t2d = n_can.t2d / n(),
+  )
+
+rm(dat_acc, dat_cancer)
+```
+
+# Multiple imputation
+
+## Preparation
+
+Select variables for analysis before multiple imputation.
+
+
+
+```{r}
+#| label: mi-prep
+dat <- dat |>
+  mutate(
+    sex = factor(sex, levels = c("F", "M")),
+    ethnicity = factor(ethnicity),
+    education = factor(ifelse(
+      education == 'Prefer not to answer',
+      NA,
+      education
+    )),
+    deprivation = factor(cut_number(deprivation, 4), ordered = TRUE),
+    smoking = factor(smoking)
+  )
+
+dat_mice <- dat |>
+  select(
+    ID_71392,
+    starts_with('dur_'),
+    'can.d',
+    'can.e',
+    'can.obs.e',
+    'can.t2d.e',
+    'dth.t',
+    'can.t',
+    'can.obs.t',
+    'can.t2d.t',
+    'age',
+    'sex',
+    'ethnicity',
+    'education',
+    'deprivation',
+    'smoking',
+    'alc.ut',
+    'sugary_diet',
+    'ffq.pmi',
+    'ffq.rmi',
+    'ffq.fvi',
+    'ffq.ofi',
+    'bmi',
+    'whtr',
+    'whr',
+    'wst'
+  )
+```
+
+## Outcome information in the imputation model
+
+Omitting the outcome from the imputation model biases covariate–outcome associations toward the null. Following White & Royston (Stat Med 2009), the survival outcome enters as the event indicator plus the Nelson–Aalen estimate of the cumulative baseline hazard.
+
+The four outcomes are nested, so their cumulative hazards are near-collinear. A single hazard term is therefore retained, alongside event indicators for all four outcomes.
+
+```{r}
+#| label: nelson-aalen
+# Nelson-Aalen cumulative hazard as a step function, evaluated at each subject's follow-up time.
+na_hazard <- function(time, status) {
+  keep <- !is.na(time) & !is.na(status) & time > 0
+  if (sum(keep) == 0) {
+    stop("No usable rows for Nelson-Aalen.")
+  }
+  bh <- survival::basehaz(
+    survival::coxph(survival::Surv(time[keep], status[keep]) ~ 1)
+  )
+  out <- rep(NA_real_, length(time))
+  out[keep] <- stats::approx(
+    x = bh$time,
+    y = bh$hazard,
+    xout = time[keep],
+    method = "constant",
+    rule = 2,
+    f = 0
+  )$y
+  out
+}
+
+dat_mice <- dat_mice |>
+  mutate(na_dth = na_hazard(dth.t, can.d))
+```
+
+## Fitting the MI model
+
+Build the predictor matrix (block the ID, raw survival times, and collinear accelerometer variable; force in outcome information), then fit MI in parallel.
+
+```{r}
+#| label: mi-fit
+pred <- quickpred(dat_mice)
+
+# Never use the ID as a predictor
+pred[, "ID_71392"] <- 0
+pred["ID_71392", ] <- 0
+
+# Drop all raw survival times as predictors
+pred[, c("dth.t", "can.t", "can.obs.t", "can.t2d.t")] <- 0
+
+# Force in outcome indicators + Nelson-Aalen hazard
+outcome_info <- c("can.d", "can.e", "can.obs.e", "can.t2d.e", "na_dth")
+pred[, outcome_info] <- 1
+
+# Never impute the outcome information itself
+pred[outcome_info, ] <- 0
+
+# Exclude collinear accelerometer variables  as predictors
+pred[, "dur_total_nonwear"] <- 0
+pred[, c(
+  "dur_day_bouts_SED_30_min",
+  "dur_day_bouts_SED_10_min",
+  "dur_day_bouts_SED_60_min"
+)] <- 0
+
+mice_fit <- futuremice(
+  dat_mice,
+  predictorMatrix = pred,
+  m = m_imp,
+  parallelseed = seed_mi,
+  n.core = n_workers
+)
+
+rm(pred)
+```
+
+## Defining interrupted SB within MIDS
+
+Expand to long format, derive interrupted SED (total minus bouted, at each bout threshold) within every imputation, then reconstitute the `mids` object.
+
+```{r}
+#| label: interrupted-sed
+dat_mice_long <- complete(mice_fit, action = "long", include = TRUE)
+
+dat_mice_long <- dat_mice_long |>
+  mutate(
+    dur_day_interrupted_SED_30_min = dur_total_SED - dur_day_bouts_SED_30_min,
+    dur_day_interrupted_SED_60_min = dur_total_SED - dur_day_bouts_SED_60_min,
+    dur_day_interrupted_SED_10_min = dur_total_SED - dur_day_bouts_SED_10_min
+  )
+
+mice_fit <- dat_mice_long |> as.mids()
+rm(dat_mice_long)
+
+imp_list <- complete(mice_fit, action = 'all')
+```
+
+# Model specification
+
+Shared covariate set, outcome/exposure lookup tables, labels, and the two Cox-fitting wrappers reused across all analyses below.
+
+```{r}
+#| label: model-spec
+covars <- c(
+  "age",
+  "sex",
+  "ethnicity",
+  "deprivation",
+  "education",
+  "smoking",
+  "alc.ut",
+  "sugary_diet",
+  "ffq.pmi",
+  "ffq.rmi",
+  "ffq.fvi",
+  "ffq.ofi"
+)
+
+outcomes <- tribble(
+  ~model , ~time       , ~event      ,
+  "m0"   , "dth.t"     , "can.d"     ,
+  "m1"   , "can.t"     , "can.e"     ,
+  "m2"   , "can.obs.t" , "can.obs.e" ,
+  "m3"   , "can.t2d.t" , "can.t2d.e"
+)
+
+sed_vars <- c(
+  "dur_total_SED",
+  "dur_day_bouts_SED_30_min",
+  "dur_day_interrupted_SED_30_min"
+)
+
+sed_labels <- c(
+  dur_total_SED = "Total SED",
+  dur_day_bouts_SED_30_min = "Bouted (prolonged) SED",
+  dur_day_interrupted_SED_30_min = "Interrupted SED"
+)
+
+outcome_labels <- c(
+  m0 = "Cancer mortality",
+  m1 = "Cancer incidence",
+  m2 = "Obesity cancer",
+  m3 = "T2D cancer"
+)
+
+spanners <- c(
+  "**Cancer mortality**",
+  "**Cancer incidence**",
+  "**Obesity cancer**",
+  "**T2D cancer**"
+)
+
+held <- c("dur_total_nonwear", "dur_total_nighttime")
+
+cox_fit <- \(f, df) {
+  # linear + ISM (for use with gtsummary)
+  coxph(f, data = df, model = TRUE)
+}
+
+cox_fit_light <- \(f, df) {
+  # interactions (manual pooling)
+  coxph(f, data = df, model = FALSE, x = FALSE, y = TRUE)
+}
+```
+
+# Analysis 1 - Cox linear association and check for m
+
+Linear-term Cox models for each of the three SED variables against each of the four outcomes, pooled with Rubin's rules.
+
+```{r}
+#| label: linear-fit
+exposures <- tibble(exposure = sed_vars)
+
+grid_lin <- crossing(outcomes, exposures) |>
+  mutate(
+    formula = pmap(list(time, event, exposure), \(time, event, exposure) {
+      reformulate(
+        c(exposure, covars),
+        response = sprintf("Surv(%s, %s)", time, event)
+      )
+    })
+  )
+
+fit_one <- \(f) {
+  analyses <- future_map(
+    imp_list,
+    \(df) cox_fit(f, df),
+    .options = furrr_options(seed = TRUE)
+  )
+  as.mira(analyses)
+}
+
+plan(multisession, workers = n_workers)
+grid_lin <- grid_lin |>
+  mutate(
+    fit = future_map(formula, fit_one, .options = furrr_options(seed = TRUE))
+  )
+plan(sequential)
+```
+
+## Check number of imputations
+
+Based on von Hippel (2020) quadratic rule.
+
+```{r}
+#| label: how-many-imp
+grid_lin <- grid_lin |>
+  mutate(n_imp = map_int(fit, \(x) how_many_imputations(x)))
+
+grid_lin |> select(model, exposure, n_imp) |> arrange(desc(n_imp))
+```
+
+## Table
+
+```{r}
+#| label: linear-table
+grid_lin <- grid_lin |>
+  mutate(
+    tbl = map2(fit, exposure, \(fit, exp) {
+      tbl_regression(fit, include = all_of(exp), exponentiate = TRUE)
+    })
+  )
+
+final_tbl_linear <- grid_lin |>
+  summarise(stacked = list(tbl_stack(tbl)), .by = model) |>
+  pull(stacked) |>
+  tbl_merge(tab_spanner = spanners)
+
+final_tbl_linear
+
+grid_lin <- grid_lin |> select(-fit, -formula)
+invisible(gc())
+```
+
+# Analysis 2 - Penalised splines for the 3 SED variables
+
+No reliable method exists for pooling `pspline()` smooths across imputations, so this is fitted on imputation #1 only.
+
+```{r}
+#| label: pspline-fit
+imp1 <- imp_list[[1]]
+
+# Set to e.g. "m1" to restrict to one outcome (3-panel figure)
+outcomes_to_plot <- outcomes$model
+
+spline_curve <- \(
+  exposure,
+  time,
+  event,
+  data,
+  trim = c(0.01, 0.99),
+  n_grid = 200
+) {
+  f <- reformulate(
+    c(sprintf("pspline(%s)", exposure), covars),
+    response = sprintf("Surv(%s, %s)", time, event)
+  )
+
+  fit <- coxph(f, data = data, model = TRUE)
+
+  pt <- termplot(fit, se = TRUE, plot = FALSE)
+  key <- names(pt)[grepl(exposure, names(pt), fixed = TRUE)][1]
+
+  d <- pt[[key]] # columns: x, y, se
+
+  qs <- quantile(data[[exposure]], trim, na.rm = TRUE)
+  xg <- seq(qs[1], qs[2], length.out = n_grid)
+
+  y <- approx(d$x, d$y, xout = xg)$y
+  se <- approx(d$x, d$se, xout = xg)$y
+
+  tibble(
+    x = xg,
+    hr = exp(y),
+    lo = exp(y - 1.96 * se),
+    hi = exp(y + 1.96 * se)
+  )
+}
+
+spline_df <- outcomes |>
+  filter(model %in% outcomes_to_plot) |>
+  crossing(exposure = sed_vars) |>
+  mutate(
+    curve = pmap(list(exposure, time, event), \(e, t, ev) {
+      spline_curve(e, t, ev, data = imp1)
+    })
+  ) |>
+  select(model, exposure, curve) |>
+  unnest(curve) |>
+  mutate(
+    outcome = factor(outcome_labels[model], levels = outcome_labels),
+    sed = factor(sed_labels[exposure], levels = sed_labels)
+  )
+```
+
+```{r}
+#| label: pspline-figure
+#| fig-width: 10
+#| fig-height: 8
+p_spline <- ggplot(spline_df, aes(x, hr)) +
+  geom_ribbon(aes(ymin = lo, ymax = hi), alpha = 0.15) +
+  geom_line(linewidth = 0.7) +
+  geom_hline(yintercept = 1, linetype = 2, linewidth = 0.3) +
+  facet_grid(outcome ~ sed, scales = 'free_x') +
+  scale_y_continuous(breaks = c(0.5, 0.7, 1, 1.5, 2, 3)) +
+  labs(
+    x = "Hours per day",
+    y = "Hazard ratio"
+  ) +
+  theme_bw(base_size = 11) +
+  theme(panel.grid.minor = element_blank())
+
+p_spline
+ggsave("fig_pspline_sed.pdf", p_spline, width = 10, height = 8, dpi = 300)
+```
+
+# Analysis 3 - Multiplicative interaction: SED × adiposity markers
+
+Reported estimate is the ratio of HRs, pooled with Rubin's rules.
+
+```{r}
+#| label: adiposity-markers
+
+add_markers <- function(df) {
+  fem <- df$sex == "F"
+  df |>
+    mutate(
+      high_bmi = as.integer(bmi >= 30),
+      high_whtr = as.integer(whtr >= 0.5),
+      high_whr = as.integer((fem & whr >= 0.85) | (!fem & whr >= 0.90)),
+      high_wc = as.integer((fem & wst >= 88) | (!fem & wst >= 102))
+    )
+}
+imp_int <- map(imp_list, add_markers)
+
+markers <- c(
+  high_bmi = "High BMI (>= 30)",
+  high_whtr = "High WHtR (>= 0.5)",
+  high_whr = "High WHR (>= 0.85 F / 0.90 M)",
+  high_wc = "High WC (>= 88 F / 102 M)"
+)
+```
+
+```{r}
+#| label: interaction-fit
+int_grid <- crossing(outcomes, sed = sed_vars, marker = names(markers)) |>
+  mutate(int_term = paste0(sed, ":", marker))
+
+# Pool inside the mapper and return only the interaction row
+fit_interaction <- function(time, event, sed, marker, int_term) {
+  f <- reformulate(
+    c(paste0(sed, "*", marker), covars),
+    response = sprintf("Surv(%s, %s)", time, event)
+  )
+  analyses <- future_map(
+    imp_int,
+    \(df) cox_fit_light(f, df),
+    .options = furrr_options(seed = TRUE)
+  )
+  s <- summary(pool(as.mira(analyses)), conf.int = TRUE)
+  r <- s[s$term == int_term, , drop = FALSE]
+  tibble(
+    hr = exp(r$estimate),
+    lo = exp(r$`2.5 %`),
+    hi = exp(r$`97.5 %`),
+    p = r$p.value
+  )
+}
+
+plan(multisession, workers = n_workers)
+int_res <- int_grid |>
+  mutate(
+    row = pmap(list(time, event, sed, marker, int_term), fit_interaction)
+  ) |>
+  select(model, sed, marker, row) |>
+  unnest(row)
+plan(sequential)
+
+int_res <- int_res |>
+  mutate(
+    est = sprintf("%.2f (%.2f\u2013%.2f)", hr, lo, hi),
+    p_fmt = ifelse(p < 0.001, "<0.001", sprintf("%.3f", p)),
+    SED = factor(sed_labels[sed], levels = sed_labels),
+    Marker = factor(markers[marker], levels = markers),
+    Outcome = factor(outcome_labels[model], levels = outcome_labels)
+  )
+```
+
+```{r}
+#| label: interaction-table
+final_tbl_interaction <- int_res |>
+  mutate(cell = paste0(est, "  p=", p_fmt)) |>
+  select(SED, Marker, Outcome, cell) |>
+  pivot_wider(names_from = Outcome, values_from = cell) |>
+  arrange(SED, Marker) |>
+  gt(groupname_col = "SED") |>
+  tab_header(
+    title = "Multiplicative interaction: SED x adiposity markers"
+  ) |>
+  cols_label(Marker = "Adiposity marker")
+
+final_tbl_interaction
+```
+
+# Analysis 4 - ISM with both SED variables in a single table
+
+Leave-one-out isotemporal substitution, run twice. The donor is omitted from the right-hand side and therefore acts as the reference; every remaining recipient is estimable.
+
+```{r}
+#| label: ism-runner
+make_prep <- function(donor, recipients, units_hr, held) {
+  partition <- c(held, donor, recipients)
+  function(df) {
+    df[partition] <- df[partition] / rowSums(df[partition]) * 24
+    for (r in recipients) {
+      df[[r]] <- pmax(df[[r]], 0) / units_hr[[r]]
+    }
+    df
+  }
+}
+
+run_ism <- function(donor, recipients, units_hr, held, keep_labels) {
+  imp_prepped <- map(imp_list, make_prep(donor, recipients, units_hr, held))
+  rhs <- c(held, recipients, covars)
+
+  plan(multisession, workers = n_workers)
+  g <- outcomes |>
+    mutate(
+      fit = map2(time, event, \(time, event) {
+        f <- as.formula(paste0(
+          "Surv(",
+          time,
+          ", ",
+          event,
+          ") ~ ",
+          paste(rhs, collapse = " + ")
+        ))
+        analyses <- future_map(
+          imp_prepped,
+          \(df) cox_fit(f, df),
+          .options = furrr_options(seed = TRUE)
+        )
+        as.mira(analyses)
+      })
+    )
+  plan(sequential)
+
+  # One row per recipient (donor is absent from RHS = the reference): each HR is
+  # the effect of moving that recipient's unit of time OUT of the donor and IN.
+  g |>
+    mutate(
+      tbl = map(fit, \(fit) {
+        tbl_regression(
+          fit,
+          include = all_of(recipients),
+          label = as.list(keep_labels[recipients]),
+          exponentiate = TRUE
+        )
+      })
+    )
+}
+```
+
+```{r}
+#| label: ism
+# Reallocation units (minutes) - identical in both directions
+unit_min <- c(
+  dur_day_bouts_SED_30_min = 60,
+  dur_day_interrupted_SED_30_min = 60,
+  dur_total_LPA = 60,
+  dur_total_MPA = 30,
+  dur_total_VPA = 5
+)
+
+part_labels <- c(
+  dur_day_bouts_SED_30_min = "Prolonged SED",
+  dur_day_interrupted_SED_30_min = "Interrupted SED",
+  dur_total_LPA = "LPA",
+  dur_total_MPA = "MPA",
+  dur_total_VPA = "VPA"
+)
+
+mk_labels <- function(vars) {
+  setNames(sprintf("%s (per %d min)", part_labels[vars], unit_min[vars]), vars)
+}
+
+# ---- ISM A: donor = BOUTED SED -------------------------------------------
+# Time is taken OUT of bouted SED and moved INTO each recipient.
+recip_A <- c(
+  "dur_day_interrupted_SED_30_min",
+  "dur_total_LPA",
+  "dur_total_MPA",
+  "dur_total_VPA"
+)
+units_A <- unit_min[recip_A] / 60 # data are in hours
+
+grid_A <- run_ism(
+  donor = "dur_day_bouts_SED_30_min",
+  recipients = recip_A,
+  units_hr = units_A,
+  held = held,
+  keep_labels = mk_labels(recip_A)
+)
+
+# ---- ISM B: donor = INTERRUPTED SED --------------------------------------
+recip_B <- c(
+  "dur_day_bouts_SED_30_min",
+  "dur_total_LPA",
+  "dur_total_MPA",
+  "dur_total_VPA"
+)
+units_B <- unit_min[recip_B] / 60
+
+grid_B <- run_ism(
+  donor = "dur_day_interrupted_SED_30_min",
+  recipients = recip_B,
+  units_hr = units_B,
+  held = held,
+  keep_labels = mk_labels(recip_B)
+)
+
+# Merge across outcomes FIRST (recipient names are unique within one ISM block).
+# Stacking first would duplicate LPA/MPA/VPA and tbl_merge()'s join would misalign rows.
+tbl_ism_A <- tbl_merge(grid_A$tbl, tab_spanner = spanners)
+tbl_ism_B <- tbl_merge(grid_B$tbl, tab_spanner = spanners)
+
+# Then stack the two merged tables: 4 rows + 4 rows = 8 rows per outcome.
+final_tbl_ism_both <- tbl_stack(
+  list(tbl_ism_A, tbl_ism_B),
+  group_header = c(
+    "Replacing prolonged SED",
+    "Replacing interrupted SED"
+  )
+)
+
+final_tbl_ism_both
+
+grid_A <- grid_A |> select(-fit)
+grid_B <- grid_B |> select(-fit)
+invisible(gc())
+```
+
+# Session info
+
+```{r}
+#| label: session
+sessionInfo()
+```
