@@ -37,8 +37,8 @@ Merge accelerometer summaries with the cleaned UK Biobank data, convert duration
 
 ```{r}
 #| label: import
-dat_cancer <- read.csv('dat_cancer_20260215.csv')
-dat_acc <- read.csv('acc_2026_7d_final_20260215.csv')
+dat_cancer <- read.csv('./post-pub/dat_cancer_20260215.csv')
+dat_acc <- read.csv('./post-pub/acc_2026_7d_final_20260215.csv')
 
 dat_acc <- dat_acc |>
   mutate(ID_71392 = str_sub(ID, 1, 7) |> as.numeric(), .before = ID) |>
@@ -335,7 +335,7 @@ cox_fit_light <- \(f, df) {
 }
 ```
 
-# Analysis 1 - Cox linear association and check for m
+# Table 2 - Cox linear association
 
 Linear-term Cox models for each of the three SED variables against each of the four outcomes, pooled with Rubin's rules.
 
@@ -404,7 +404,7 @@ grid_lin <- grid_lin |> select(-fit, -formula)
 invisible(gc())
 ```
 
-# Analysis 2 - Penalised splines for the 3 SED variables
+# Figure 1 - Penalised splines for the 3 SED variables
 
 No reliable method exists for pooling `pspline()` smooths across imputations, so this is fitted on imputation #1 only.
 
@@ -486,7 +486,7 @@ p_spline
 ggsave("fig_pspline_sed.pdf", p_spline, width = 10, height = 8, dpi = 300)
 ```
 
-# Analysis 3 - Multiplicative interaction: SED × adiposity markers
+# Table 3 - Multiplicative interaction: SED × adiposity markers
 
 Reported estimate is the ratio of HRs, pooled with Rubin's rules.
 
@@ -574,7 +574,7 @@ final_tbl_interaction <- int_res |>
 final_tbl_interaction
 ```
 
-# Analysis 4 - ISM with both SED variables in a single table
+# Table 4 - ISM with both SED variables 
 
 Leave-one-out isotemporal substitution, run twice. The donor is omitted from the right-hand side and therefore acts as the reference; every remaining recipient is estimable.
 
@@ -709,6 +709,110 @@ final_tbl_ism_both
 
 grid_A <- grid_A |> select(-fit)
 grid_B <- grid_B |> select(-fit)
+invisible(gc())
+```
+
+# Supplementary analysis
+
+## Two-year landmark analysis
+
+To address reverse causation (occult disease at baseline both altering behaviour and shortening apparent follow-up), we re-anchor the risk-set start to 2 years after the end of accelerometer wear: the first 2 years of follow-up are excluded, and remaining follow-up time is re-zeroed at this landmark. 
+
+### Landmark cohort
+
+```{r}
+#| label: lm-prep
+imp_list_lm <- map(imp_list, \(df) {
+  df |>
+    mutate(
+      age = age + 2,
+      across(ends_with('.t'), ~ .x - 2)
+    ) |>
+    filter(can.t > 0, dth.t > 0, can.obs.t > 0, can.t2d.t > 0)
+})
+
+# Sample size retained at the 2-year landmark
+nrow(imp_list_lm[[1]])
+
+# Confirm all follow-up time is positive post-landmark
+imp_list_lm[[1]] |>
+  summarise(across(c(dth.t, can.t, can.obs.t, can.t2d.t), min))
+
+# Number (%) of primary events after the landmark
+imp_list_lm[[1]] |>
+  summarise(
+    n_can.dth = sum(can.d == 1),
+    p_can.dth = n_can.dth / n(),
+
+    n_can.all = sum(can.e == 1),
+    p_can.all = n_can.all / n(),
+
+    n_can.obs = sum(can.obs.e == 1),
+    p_can.obs = n_can.obs / n(),
+
+    n_can.t2d = sum(can.t2d.e == 1),
+    p_can.t2d = n_can.t2d / n(),
+  )
+```
+
+### Linear Cox association
+
+Same linear-term Cox specification as Analysis 1, refit on the landmark sample and pooled with Rubin's rules.
+
+```{r}
+#| label: lm-linear-fit
+grid_lin_lm <- crossing(outcomes, exposures) |>
+  mutate(
+    formula = pmap(list(time, event, exposure), \(time, event, exposure) {
+      reformulate(
+        c(exposure, covars),
+        response = sprintf("Surv(%s, %s)", time, event)
+      )
+    })
+  )
+
+fit_one_lm <- \(f) {
+  analyses <- future_map(
+    imp_list_lm,
+    \(df) cox_fit(f, df),
+    .options = furrr_options(seed = TRUE)
+  )
+  as.mira(analyses)
+}
+
+plan(multisession, workers = n_workers)
+grid_lin_lm <- grid_lin_lm |>
+  mutate(
+    fit = future_map(formula, fit_one_lm, .options = furrr_options(seed = TRUE))
+  )
+plan(sequential)
+```
+
+```{r}
+#| label: lm-how-many-imp
+grid_lin_lm <- grid_lin_lm |>
+  mutate(n_imp = map_int(fit, \(x) how_many_imputations(x)))
+
+grid_lin_lm |> select(model, exposure, n_imp) |> arrange(desc(n_imp))
+```
+
+```{r}
+#| label: lm-linear-table
+grid_lin_lm <- grid_lin_lm |>
+  mutate(
+    tbl = map2(fit, exposure, \(fit, exp) {
+      tbl_regression(fit, include = all_of(exp), exponentiate = TRUE)
+    })
+  )
+
+final_tbl_linear_lm <- grid_lin_lm |>
+  summarise(stacked = list(tbl_stack(tbl)), .by = model) |>
+  pull(stacked) |>
+  tbl_merge(tab_spanner = spanners)
+
+final_tbl_linear_lm
+
+grid_lin_lm <- grid_lin_lm |> select(-fit, -formula)
 invisible(gc())
 ```
 
